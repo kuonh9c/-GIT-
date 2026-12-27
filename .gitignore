@@ -1,0 +1,5 @@
+# Cloudflare Pages 构建产物
+dist/
+# 依赖 / 本地备份
+node_modules/
+*.zip

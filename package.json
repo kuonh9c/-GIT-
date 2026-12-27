@@ -1,0 +1,9 @@
+{
+  "name": "xueshan-portfolio",
+  "version": "5.3.0",
+  "private": true,
+  "description": "雪山版个人主页 · 雪夜灯塔 WebGL2 单页（v5.3 星云叠层 · 远景透视）",
+  "scripts": {
+    "build": "node pages-build.mjs"
+  }
+}
