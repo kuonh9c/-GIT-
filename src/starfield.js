@@ -1,5 +1,5 @@
 /* ==========================================================================
-   星云叠层「逆世界」v5.3（三排纵深 · 顶天收带 · 视角共视版）· 冷蓝紫星云 + 星海 / 三排错位倒悬垂脊 + 贴体等高线 / 星座星链
+   星云叠层「逆世界」v5.4（三排纵深 · 顶天收带 · 视角共视 · 侵蚀造山版）· 冷蓝紫星云 + 星海 / 三排错位倒悬垂脊 + 贴体等高线 / 星座星链
    --------------------------------------------------------------------------
    · 叠层画布从 .hero 顶端（= 网页最顶端）起，高度自动跟随主标题 h1 底部略往下，clamp 到 30%~62% 首屏高
    · v5.1「顶天」：三排垂幕纵向上延到参考 yr 9.5（可见顶端 ≈ 6.45），顶部羽化 featherTop 默认 0（不羽化）、
@@ -19,6 +19,14 @@
           星海向上 / 向下扩展（el −0.90..0.86，与原星海同密度）→ 抬头 / 低头不露边、不出现空星区、看不到「山的上边」
        ④ 星云 / 星尘微点同样按叠层相机反投影「锁在天球上」（FS_NEBULA 用 uYaw/uPitch/uFoc →
           p = 0.5·fv·(tan az, tan elev)；默认视角构图不变），不再用 0.22 / 0.30 的弱跟随
+   · v5.4「侵蚀造山」（造山思路参考 Inigo Quilez《Elevated》/ Hankz__《热门Shader解析06｜高度场步进》）：
+     ① 值噪声改「五次平滑插值 + 解析导数」noiseD(x,z) → [val, ∂x, ∂z]；
+     ② fBM 每 octave 旋转 36.87° 再 ×2.03+偏移（打破格点轴向对齐）；
+     ③ 导数侵蚀：slope 累积各 octave 梯度，damp = 1/(1 + |slope|²·1.15)，高阶幅度 × mix(1, damp, erosion)
+        → 陡坡处高频被抹平（崖面光滑）、峰顶 / 脊线保留细节 → 自然侵蚀出来的山脊与沟壑；
+        只替换「垂幕浮雕 hangRelief」（4 oct 主脊 + 3 oct 细节，erosion 1.0；按实测 mean/std 做重心平移 / 对比拉伸对齐旧幅度）；
+        剪影下缘 ridgeBottom 的主峰 / 次级垂尖 / 大尺度分量保持 v5.3 原式（垂尖位置 / 红区深度完全不变），仅边缘细碎锯齿 jag 换 3 oct 侵蚀
+     ④ 横向网格 nx 257 → 513（dx 0.75 → 0.375）承接高 octave 细节；顶点 513×271 = 139 023（Uint32 索引）
    · v5.2 保留：三排垂脊 BAND_Y=4.0 收带；星云 / 星点亮度 ×1.30
    · 融合方式：本脚本把画面渲染到隐藏画布 #starOverlay（线性 HDR 经 sqrt 编码），
      由主场景 Pass 1（scene.frag → renderNightSky）在「夜空底色之后、光束 / 灯塔 / 主峰之前」
@@ -189,8 +197,10 @@
   //     FS_TERRAIN 里另用 aCut 保证 vW.y 到网格顶前 alpha 归 0（任何 rel 都不硬切）→ 抬头到极限也看不到「山的上边」
   //   索引改 Uint32（257×271 = 69 647 顶点 > 65535）—— WebGL2 原生支持 UNSIGNED_INT
   //   局部网格下缘仍从各排 yMin（≤ −dMax，保证垂尖被 toEdge 剪影裁出而不是被网格底边切平）
+  //   v5.4「侵蚀造山」：nx 257 → 513（dx 0.75 → 0.375 参考单位），接住侵蚀 fBM 的高 octave 细节（法线 / 剪影更锐）；
+  //     顶点 513×271 = 139 023、索引 512×270×6 = 829 440（Uint32）
   const BAND_Y = 4.0;
-  const REF = { x0: -96, x1: 96, nx: 257, yTop: 11.4, ny: 227, dist: 29.5 };
+  const REF = { x0: -96, x1: 96, nx: 513, yTop: 11.4, ny: 227, dist: 29.5 };
   const EXT = { yTop: 22.4, ny: 44 };   // v5.3：uniform 段以上的非均匀延伸（44 行 → 22.4）
   const BREF = 3.0;              // 等高线随垂尖剖面弯折的参考深度
 
@@ -219,6 +229,7 @@
     }
   ];
 
+  // ---- 剪影用：旧 fbm2（三次插值值噪声，2 octave）—— v5.3 的形状 / 垂尖位置保持不变（用户已确认「山脉形状位置已经比较合适」）----
   function makeNoise(seed) {
     const perm = new Uint8Array(512), vals = new Float32Array(256);
     const rnd = mulberry32(seed);
@@ -241,7 +252,57 @@
     return s / norm;
   }
 
+  // ---- v5.4「侵蚀造山」（造山思路参考 Inigo Quilez《Elevated》/ Hankz__《热门Shader解析06｜高度场步进》）：
+  //   只替换「垂幕浮雕 hangRelief」（山体内部的脊 / 沟 / 明暗 / 等高线弯折）；剪影下缘 ridgeBottom 保持 v5.3 原样 →
+  //   垂尖位置、疏密、红区深度分布完全不变，只把山体从「圆润的软浮雕」升级成「侵蚀过的岩体」
+  //   ① 值噪声改「五次平滑插值 + 解析导数」：noiseD(x, z, out) → out = [val, ∂x, ∂z]（quintic smoothstep，导数连续）
+  //   ② fBM 每个 octave 旋转 36.87°（(0.8, −0.6; 0.6, 0.8)）再 ×2.03 + 偏移 → 打破格点轴向对齐，纹理不再「十字花」
+  //   ③ 导数侵蚀：slope += 各 octave 的梯度；damp = 1 / (1 + |slope|²·1.15)；高阶幅度 × mix(1, damp, erosion)
+  //      → 陡坡处高频被压平（崖面光滑）、山脊 / 峰顶（坡度小）保留细节 → 自然侵蚀出来的山脊与沟壑
+  //   ④ 侵蚀 fBM 的分布比旧 fbm2 重心更低、尾部更窄 → 按实测 mean/std 做重心平移 / 对比拉伸（常数见下）
+  const ND = new Float64Array(3);
+  function makeNoiseD(seed) {
+    const perm = new Uint8Array(512), vals = new Float32Array(256);
+    const rnd = mulberry32(seed);
+    for (let i = 0; i < 256; i++) { perm[i] = i; vals[i] = rnd(); }
+    for (let i = 255; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const t = perm[i]; perm[i] = perm[j]; perm[j] = t; }
+    for (let i = 0; i < 256; i++) perm[256 + i] = perm[i];
+    const h2 = (ix, iz) => vals[perm[(perm[ix & 255] + (iz & 255)) & 255]];
+    return function (x, z, o) {
+      const ix = Math.floor(x), iz = Math.floor(z);
+      const fx = x - ix, fz = z - iz;
+      const ux = fx * fx * fx * (fx * (fx * 6 - 15) + 10);   // quintic f(t) = 6t⁵−15t⁴+10t³
+      const uz = fz * fz * fz * (fz * (fz * 6 - 15) + 10);
+      const dux = 30 * fx * fx * (fx * (fx - 2) + 1);          // f'(t) = 30t²(t−1)²
+      const duz = 30 * fz * fz * (fz * (fz - 2) + 1);
+      const a = h2(ix, iz), b = h2(ix + 1, iz), c = h2(ix, iz + 1), d = h2(ix + 1, iz + 1);
+      const k1 = b - a, k2 = c - a, k4 = a - b - c + d;
+      o[0] = a + k1 * ux + k2 * uz + k4 * ux * uz;
+      o[1] = dux * (k1 + k4 * uz);
+      o[2] = duz * (k2 + k4 * ux);
+      return o;
+    };
+  }
+  const noiseD = makeNoiseD(20261226);
+  const ROT_C = 0.8, ROT_S = 0.6;   // 每 octave 旋转 36.87°（0.8²+0.6² = 1）
+  // 侵蚀 fBM：oct 个 octave（幅度 1, 1/2, 1/4…，旋转 ×2.03 累乘 + 平移），erosion 0..1 控制陡坡高频衰减强度
+  function fbmE(x, z, oct, erosion) {
+    let px = x, pz = z, amp = 1, sum = 0, sx = 0, sz = 0, norm = 0;
+    for (let i = 0; i < oct; i++) {
+      noiseD(px, pz, ND);
+      sx += ND[1]; sz += ND[2];
+      const damp = 1 / (1 + (sx * sx + sz * sz) * 1.15);       // IQ Elevated：octave 局部坐标下的累积梯度平方
+      sum += amp * ND[0] * (1 - erosion + erosion * damp);
+      norm += amp; amp *= 0.5;
+      const nx = ROT_C * px - ROT_S * pz + 3.1, nz = ROT_S * px + ROT_C * pz + 1.7;
+      px = nx * 2.03; pz = nz * 2.03;
+    }
+    return sum / norm;
+  }
+
   // 倒悬山脊剪影下缘 bottom(xr)（参考空间里的垂深，正数）：一维连续噪声链 → 山尖朝下、左右连成片
+  //   v5.3 原式保留（主峰 n1 / 次级垂尖 n2 / 大尺度 n4 不变 → 形状、位置、红区深度完全一致）；
+  //   v5.4 只把边缘细碎锯齿 jag 换成 3 octave 侵蚀 fBM（−0.366 / ×2.3 对齐旧分布）→ 剪影边缘带一点侵蚀后的碎岩感
   //   每排用不同的 seed（相位）/ fMul（频率缩放）→ 三排的垂尖位置、疏密互不重复
   function ridgeBottom(x, L) {
     const f = L.fMul, p0 = L.seed[0], p1 = L.seed[1];
@@ -250,17 +311,18 @@
     const n2 = fbm2(x * 0.165 * f - 4.2 + p0 * 1.7, 1.3 + p1 * 0.8, 2);
     const s2 = Math.pow(smooth(0.43, 0.68, n2), 2.70);          // 次级垂尖：挂在主脊之间
     const n4 = fbm2(x * 0.028 * f + 12.0 + p0 * 0.6, 5.1 + p1, 2);
-    const jag = (fbm2(x * 0.55 * f + 1.7 + p0 * 2.3, 4.4 + p1 * 1.1, 2) - 0.5) * 2;
+    const jag = (fbmE(x * 0.55 * f + 1.7 + p0 * 2.3, 4.4 + p1 * 1.1, 3, 0.70) - 0.366) * 2.3;
     const d = L.b0 + L.b1 * (s1 + 0.42 * s2 * (0.4 + 0.6 * s1)) + L.b4 * (n4 - 0.5) + 0.34 * jag;
     return clamp(d, L.dMin, L.dMax);
   }
-  // 垂幕浮雕（参考空间）：rel(xr, yr) → 垂尖处鼓起 + 二维噪声 → 体积明暗 & 等高线弯折
+  // 垂幕浮雕（参考空间）：rel(xr, yr) → 垂尖处鼓起 + 侵蚀浮雕（4 oct 主脊 + 3 oct 细节，erosion 1.0）
+  //   v5.4：常数 0.411 / 0.335 与系数 1.02 / 1.07 对齐旧 fbm2 的重心与幅度（主脊 0.472/0.142、细节 0.503/0.163）
   function hangRelief(x, y, bottom, L) {
     const f = L.fMul, p0 = L.seed[0], p1 = L.seed[1];
-    const n = fbm2(x * 0.085 * f + 3.1 + p0, y * 0.21 * f + 7.7 + p1, 3);
-    const n2 = fbm2(x * 0.21 * f - 1.2 + p1, y * 0.47 * f + 2.9 + p0, 2);
+    const n = (fbmE(x * 0.085 * f + 3.1 + p0, y * 0.21 * f + 7.7 + p1, 4, 1.0) - 0.411) * 1.02;
+    const n2 = (fbmE(x * 0.21 * f - 1.2 + p1, y * 0.47 * f + 2.9 + p0, 3, 1.0) - 0.335) * 1.07;
     const bulge = smooth(0.0, L.bulge0, bottom + y);
-    return (n - 0.5) * L.rA + (n2 - 0.5) * L.rB + L.bulge * bulge;
+    return n * L.rA + n2 * L.rB + L.bulge * bulge;
   }
 
   // 生成一排垂幕：属性 aPos(世界) / aNrm / aB(该列 bottom，参考空间) / aE(左右包络) / aRef(xr, yr, rel)
@@ -323,7 +385,7 @@
         nrm[p++] = -rx / l; nrm[p++] = -ry / l; nrm[p++] = 1 / l;
       }
     }
-    // v5.3：Uint32 索引（顶点数 257×271 = 69 647 > 65535）
+    // v5.4：Uint32 索引（顶点数 513×271 = 139 023）
     const idx = new Uint32Array((nx - 1) * (nyAll - 1) * 6);
     let q = 0;
     for (let j = 0; j < nyAll - 1; j++) {
@@ -1156,7 +1218,7 @@ void main(){
       gl.uniform1f(P.terrain.u.uContGain, L.contGain);
       gl.uniform1f(P.terrain.u.uAlphaGain, L.alphaGain);
       gl.bindVertexArray(GL.terrainVaos[li]);
-      gl.drawElements(gl.TRIANGLES, GL.terrainIdxCount, gl.UNSIGNED_INT, 0);   // v5.3：Uint32 索引（69 647 顶点）
+      gl.drawElements(gl.TRIANGLES, GL.terrainIdxCount, gl.UNSIGNED_INT, 0);   // v5.4：Uint32 索引（139 023 顶点）
     }
 
     // ---- Pass ③ 合成到画布 ----
