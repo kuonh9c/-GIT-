@@ -3232,6 +3232,8 @@ precision highp float;
 //   → 单一藏蓝夜空 → 主峰剪影 + 山顶全黑灯塔 + 绕竖轴旋转的白色探照灯
 //   → 双层 LOD Voronoi 雪晶微闪 → 夜光雪河 → 输出 HDR + 带符号弥散圆 (Alpha)
 //   渲染管线与「落日金沙」同源：scene → bokeh → refine → composite
+//   v5.5：主峰雪山叠「侵蚀浮雕」（snowErodedShade：五次插值值噪声 + 解析导数 + 旋转 fBM + 导数侵蚀，
+//         与星云叠层 v5.4 同一套造山思路；贴图山形 / 轮廓 / 灯塔构图不变，只给山体加岩脊 / 沟壑 / 缓坡积雪明暗）
 // ============================================================================
 
 in vec2 vUv;
@@ -3603,6 +3605,73 @@ float mountainElev(float az) {
   return max(e, 0.0);
 }
 
+// ===========================================================================
+// v5.5 雪山侵蚀浮雕（主场景主峰）：与星云叠层 v5.4 同一套「侵蚀造山」思路
+//   参考 Inigo Quilez《Elevated》/ Hankz__《热门Shader解析06｜高度场步进》：
+//   ① 五次插值值噪声 + 解析导数 noiseD5 → vec3(val, ∂x, ∂y)；
+//   ② fBM 每 octave 旋转 36.87° 再 ×2.03 + 平移（打破格点轴向对齐）；
+//   ③ 导数侵蚀：slope 累积各 octave 梯度，damp = 1/(1 + 1.15·|slope|²)，高阶幅度 × mix(1, damp, erosion)
+//      → 陡坡被抹平（崖面）、脊线保留细节 → 在雪山贴图上叠出一层侵蚀岩脊 / 沟壑
+// ===========================================================================
+vec3 noiseD5(vec2 x) {
+  ivec2 i = ivec2(floor(x));
+  vec2 f = fract(x);
+  vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  float a = hash1(hashCell(i, 91u));
+  float b = hash1(hashCell(i + ivec2(1, 0), 91u));
+  float c = hash1(hashCell(i + ivec2(0, 1), 91u));
+  float d = hash1(hashCell(i + ivec2(1, 1), 91u));
+  float k1 = b - a, k2 = c - a, k4 = a - b - c + d;
+  return vec3(a + k1 * u.x + k2 * u.y + k4 * u.x * u.y,
+              du * vec2(k1 + k4 * u.y, k2 + k4 * u.x));
+}
+
+// 侵蚀 fBM：返回 vec3(val, ∂val/∂x≈, ∂val/∂y≈)（按幅度和归一化）
+vec3 fbmErode(vec2 p, int oct, float erosion) {
+  mat2 R = mat2(0.9537, 0.3007, -0.3007, 0.9537);   // 每 octave 旋转 17.5°（列主序）——保持坡向拉长的各向异性
+  float amp = 1.0, sum = 0.0, norm = 0.0;
+  vec2 slope = vec2(0.0), grad = vec2(0.0);
+  for (int i = 0; i < oct; i++) {
+    vec3 n = noiseD5(p);
+    slope += n.yz;
+    float damp = 1.0 / (1.0 + dot(slope, slope) * 1.15);
+    float w = mix(1.0, damp, erosion);
+    sum += amp * n.x * w;
+    grad += amp * w * n.yz;                    // 近似梯度（不含 damp 的导数，视觉等价）
+    norm += amp; amp *= 0.5;
+    p = R * p * 2.03 + vec2(3.1, 1.7);
+  }
+  return vec3(sum, grad) / norm;
+}
+
+// 把侵蚀浮雕叠到雪山贴图色上：按坡度分「缓坡积雪 / 陡坡暗岩」，并按光照方向出明暗
+//   采样坐标跟着山形走：F = 从峰顶向外的顺坡方向、U = 等高线方向（横向细密、纵向拉长 → 沿坡放射的岩脊 / 冲沟）
+vec3 snowErodedShade(vec3 col, float tx, float ty, float mElev) {
+  float w = smoothstep(0.010, 0.055, ty);      // 山脚以下（贴图下半的远雪原 / 丝带）不叠
+  if (w <= 0.001) return col;
+  vec2 P = vec2(tx, ty - 0.266);                // 相对峰顶（mountainElev 峰位 ≈ (0, 0.266)）
+  vec2 F = normalize(vec2(tx, P.y) + vec2(1e-4, 0.0));   // 顺坡向下（从峰顶向外放射）
+  vec2 U = vec2(-F.y, F.x);                     // 沿等高线
+  float u = dot(P, U) * 30.0;
+  float v = dot(P, F) * 7.5;
+  u += (fbmErode(vec2(u * 0.22, v * 0.30) + 11.0, 2, 0.6).x - 0.36) * 9.0;   // 冲沟轻微弯曲，不是直线
+  vec3 ev = fbmErode(vec2(u, v), 3, 0.9);
+  vec2 gl = ev.yz * vec2(30.0, 7.5) * 0.95;    // 局部梯度（u 等高线向、v 顺坡向）
+  vec2 g = U * gl.x + F * gl.y;                 // → 斜率空间 (tx, ty) 梯度
+  vec3 nr = normalize(vec3(-g.x, -g.y, 1.0));
+  float lit = clamp(dot(nr, normalize(vec3(-0.42, 0.58, 0.70))), 0.0, 1.0);
+  // 成片出现：有的坡面被侵蚀出沟壑、有的坡面仍是平滑雪被
+  float patchK = smoothstep(0.24, 0.44, fbmErode(vec2(tx * 4.0, ty * 5.0), 2, 0.7).x);
+  w *= 0.62 + 0.38 * patchK;
+  float steep = length(g);
+  float snow = 1.0 - smoothstep(0.30, 1.05, steep);    // 缓坡挂雪、陡坡露暗岩
+  float shade = mix(0.66, 1.38, smoothstep(0.18, 0.82, lit));
+  vec3 outc = col * mix(1.0, shade, w);
+  outc += vec3(0.024, 0.034, 0.056) * (snow * smoothstep(0.40, 0.95, lit) * w);
+  return outc;
+}
+
 // 单一藏蓝色系渐变：地平线略亮，越往天顶越深
 vec3 nightSkyGradient(float az, float elev) {
   vec3 hor = vec3(0.040, 0.066, 0.150);
@@ -3887,6 +3956,7 @@ vec3 renderNightSky(vec3 rd, vec2 ndc, vec3 camPos, vec3 camRight, vec3 camUp, v
       vec2 muv = clamp(muvR, vec2(0.002), vec2(0.998));
       vec4 texM = texture(uMountainTex, muv);                 // SRGB8_ALPHA8 纹理：硬件已把 RGB 解码成线性光
       mCol = inverseSnowDisplay(texM.rgb);                    // 反推回 HDR → 合成后还原素材本色
+      mCol = snowErodedShade(mCol, tx, ty, mElev);            // v5.5：叠一层程序化侵蚀浮雕（岩脊 / 沟壑 / 缓坡积雪）
       // 贴图本身已带草图的雾感（山脚有雾带、两侧远脊退远变淡），这里不再额外压暗，
       // 整幅远景（含左右远脊）保持统一柔度，再交给画面末尾的雾层统一罩雾
       mMask = texM.a * mEdge;                                 // 山脊边缘的 2px 羽化已烘在 alpha 里
